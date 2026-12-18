@@ -1,0 +1,137 @@
+# =============================================================================
+# Combined gateway: Paca + 9Router on ONE public port (Altare).
+#
+# Neither app supports a path prefix (Paca hardcodes /api/v1, /ws, /assets;
+# 9Router hardcodes /api, /_next, /dashboard), so routing is a namespace
+# split at the root. Verified non-overlapping namespaces:
+#
+#   Paca API resources : /api/v1/{admin,agents,auth,git,initiatives,oauth,
+#                        plugins,port-forwards,projects,skills,users,...}
+#   9Router LLM API    : /api/v1/{chat,messages,models,embeddings,images,
+#                        audio,videos,search,web,responses,systemone}
+#   9Router dashboard  : /dashboard*, /login, /landing*, /callback*,
+#                        /_next/*, /api/{providers,keys,combos,settings,...}
+#   Paca SPA           : everything else (/, /projects/*, /assets/*, ...)
+#
+# Internal upstreams (all on localhost, started by start.sh):
+#   127.0.0.1:20128  9Router        127.0.0.1:8080  Paca API
+#   127.0.0.1:3001   Paca realtime  127.0.0.1:8081  Paca agent-runner
+#   Paca web SPA is served as static files from /srv-paca (no extra process).
+#
+# The public port comes from $PORT (Altare: 26057). TLS is terminated by
+# Altare in front of this container, so Caddy serves plain HTTP only.
+# =============================================================================
+{
+	admin off
+	auto_https off
+}
+
+:{$PORT:26057} {
+	encode gzip
+
+	log {
+		output stdout
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# ---- 9Router: LLM endpoints (clients use /v1 as base URL) ---------------
+	@ninerouter_llm path /v1 /v1/* /v1beta /v1beta/* /codex /codex/* /responses
+	handle @ninerouter_llm {
+		reverse_proxy 127.0.0.1:20128
+	}
+
+	# ---- 9Router: its slice of /api/v1 (LLM subpaths only) ------------------
+	@ninerouter_api_v1 path /api/v1/chat /api/v1/chat/* /api/v1/messages /api/v1/messages/* /api/v1/models /api/v1/models/* /api/v1/embeddings /api/v1/embeddings/* /api/v1/images /api/v1/images/* /api/v1/audio /api/v1/audio/* /api/v1/videos /api/v1/videos/* /api/v1/search /api/v1/search/* /api/v1/web /api/v1/web/* /api/v1/responses /api/v1/responses/* /api/v1/systemone /api/v1/systemone/*
+	handle @ninerouter_api_v1 {
+		reverse_proxy 127.0.0.1:20128
+	}
+
+	# ---- Paca: REST API (everything else under /api/v1) ----------------------
+	handle /api/v1/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# ---- 9Router: dashboard API (all remaining /api/*) ----------------------
+	handle /api/* {
+		reverse_proxy 127.0.0.1:20128
+	}
+
+	# ---- 9Router: dashboard pages + Next assets -----------------------------
+	@ninerouter_ui path /dashboard /dashboard/* /login /login/* /landing /landing/* /callback /callback/* /_next/* /manifest.webmanifest
+	handle @ninerouter_ui {
+		reverse_proxy 127.0.0.1:20128
+	}
+
+	# ---- Paca: realtime (Socket.IO, /ws stripped like upstream gateway) -----
+	handle_path /ws/* {
+		reverse_proxy 127.0.0.1:3001
+	}
+
+	# ---- Paca: object storage public path ------------------------------------
+	# Only used if STORAGE_PUBLIC_URL points at https://<domain>/storage and
+	# the S3 endpoint is proxied here. With Altare U3 presigned URLs the API
+	# can also hand out direct U3 URLs; then this block is simply unused.
+	# STORAGE_UPSTREAM must be host:port of the S3 endpoint (no scheme).
+	@storage path /storage/*
+	handle @storage {
+		uri strip_prefix /storage
+		reverse_proxy {$STORAGE_UPSTREAM:127.0.0.1:9} {
+			header_up Host {$STORAGE_UPSTREAM:127.0.0.1:9}
+		}
+	}
+
+	# ---- Paca: plugin bundles (local store under /data) ----------------------
+	handle_path /plugins/* {
+		root * /data/plugins-frontend
+		header Cache-Control "public, max-age=900, immutable"
+		file_server
+	}
+	handle_path /plugins-mcp/* {
+		root * /data/plugins-mcp
+		header Cache-Control "public, max-age=900, immutable"
+		file_server
+	}
+	handle_path /plugins-skills/* {
+		root * /data/plugins-skills
+		header Cache-Control "public, max-age=900, immutable"
+		file_server
+	}
+
+	# ---- Paca: OAuth + remote MCP + agent bridge -----------------------------
+	handle /oauth/consent {
+		root * /srv-paca
+		try_files {path} /index.html
+		file_server
+	}
+	@paca_oauth path /oauth/* /.well-known/oauth-*
+	handle @paca_oauth {
+		reverse_proxy 127.0.0.1:8080
+	}
+	@paca_mcp path /mcp /mcp/*
+	handle @paca_mcp {
+		reverse_proxy 127.0.0.1:3100
+	}
+	handle /agent-bridge/ws {
+		reverse_proxy 127.0.0.1:8081
+	}
+	handle /environments/*/terminal/ws {
+		reverse_proxy 127.0.0.1:8081
+	}
+	handle /environments/*/stats/ws {
+		reverse_proxy 127.0.0.1:8081
+	}
+
+	# ---- Paca: SPA (catch-all; includes /, /projects/*, /assets/*) ----------
+	handle {
+		root * /srv-paca
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
