@@ -1,12 +1,20 @@
 #!/bin/sh
 # =============================================================================
-# Supervisor for the combined 9Router + Paca container (Altare, one port).
+# Supervisor for the combined 9Router + Paca app (Altare Node runtime, one port).
+# Paths are relative to this repo; vendor/ and ninerouter/ come from setup.sh.
 # Starts every process on localhost; Caddy (foreground) owns the public port.
 # Env is namespaced per process because both apps use names like JWT_SECRET
 # and PORT: 9Router reads the plain names, Paca reads PACA_* names which are
 # mapped to the names each Paca binary expects, only for that process.
 # =============================================================================
 set -u
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+VENDOR="$APP_DIR/vendor"
+DATA_DIR="${DATA_DIR:-$APP_DIR/data}"
+export PACA_WEB_ROOT="$VENDOR/paca/web"
+export PLUGINS_FRONTEND_ROOT="$DATA_DIR/plugins-frontend"
+export PLUGINS_MCP_ROOT="$DATA_DIR/plugins-mcp"
+export PLUGINS_SKILLS_ROOT="$DATA_DIR/plugins-skills"
 
 log() { echo "[start] $*"; }
 
@@ -23,9 +31,8 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
-mkdir -p /data/9router /data/plugins /data/plugins-frontend \
-         /data/plugins-mcp /data/plugins-skills /tmp/caddy
-chown -R app:app /data /tmp/caddy 2>/dev/null || true
+mkdir -p "$DATA_DIR/9router" "$DATA_DIR/plugins" "$DATA_DIR/plugins-frontend" \
+         "$DATA_DIR/plugins-mcp" "$DATA_DIR/plugins-skills" /tmp/caddy
 
 pids=""
 start_bg() {
@@ -36,8 +43,8 @@ start_bg() {
 }
 
 # ---- Paca API (Go) -----------------------------------------------------------
-# PLUGINS_STORE=s3 is recommended on Altare (container disk may not persist);
-# local dirs under /data are the fallback.
+# PLUGINS_STORE=s3 is recommended on Altare (app disk may not persist);
+# local dirs under data/ are the fallback.
 start_bg "paca-api" env \
     ENV=production \
     PORT=8080 \
@@ -59,13 +66,13 @@ start_bg "paca-api" env \
     STORAGE_SECRET_ACCESS_KEY="${STORAGE_SECRET_ACCESS_KEY:-}" \
     STORAGE_USE_SSL="${STORAGE_USE_SSL:-true}" \
     PLUGINS_STORE="${PLUGINS_STORE:-s3}" \
-    PLUGINS_WASM_DIR=/data/plugins \
-    PLUGINS_FRONTEND_DIR=/data/plugins-frontend \
-    PLUGINS_MCP_DIR=/data/plugins-mcp \
-    PLUGINS_SKILLS_DIR=/data/plugins-skills \
+    PLUGINS_WASM_DIR="$DATA_DIR/plugins" \
+    PLUGINS_FRONTEND_DIR="$DATA_DIR/plugins-frontend" \
+    PLUGINS_MCP_DIR="$DATA_DIR/plugins-mcp" \
+    PLUGINS_SKILLS_DIR="$DATA_DIR/plugins-skills" \
     AI_AGENT_URL=http://127.0.0.1:8081 \
     AI_AGENT_INTERNAL_KEY="$PACA_INTERNAL_KEY" \
-    su-exec app:app /opt/paca/api
+    "$VENDOR/paca/api"
 
 # ---- Paca realtime (Bun + Socket.IO) ----------------------------------------
 start_bg "paca-realtime" env \
@@ -74,7 +81,7 @@ start_bg "paca-realtime" env \
     API_URL=http://127.0.0.1:8080 \
     REDIS_URL="$REDIS_URL" \
     CORS_ORIGINS="$PUBLIC_URL" \
-    su-exec app:app sh -c 'cd /opt/paca/realtime && exec bun run src/index.ts'
+    sh -c 'cd "$1" && exec "$2" run src/index.ts' sh "$VENDOR/paca/realtime" "$VENDOR/bin/bun"
 
 # ---- Paca agent-runner (Go; sandbox execution needs Docker -> unavailable) --
 # Kept running so task/agent bookkeeping and the local ACP bridge work;
@@ -89,7 +96,9 @@ start_bg "paca-agent-runner" env \
     ENCRYPTION_KEY="$PACA_ENCRYPTION_KEY" \
     WORKER_CONCURRENCY="${PACA_WORKER_CONCURRENCY:-2}" \
     DOCKER_SOCKET=/nonexistent/docker.sock \
-    su-exec app:app sh -c 'cd /opt/paca && exec ./agent-runner'
+    AGENT_SERVER_IMAGE=ghcr.io/paca-ai/paca-agent-server-goose:latest \
+    AGENT_RUNNER_ALLOWED_AGENT_IDS='*' \
+    sh -c 'cd "$1" && exec ./agent-runner' sh "$VENDOR/paca"
 
 # ---- Paca remote MCP (Node) ---------------------------------------------------
 start_bg "paca-mcp" env \
@@ -98,27 +107,27 @@ start_bg "paca-mcp" env \
     PACA_API_URL=http://127.0.0.1:8080 \
     PACA_MCP_PUBLIC_URL="$PUBLIC_URL" \
     PACA_MCP_RESOURCE_METADATA_URL="$PUBLIC_URL/.well-known/oauth-protected-resource/mcp" \
-    su-exec app:app sh -c 'cd /opt/paca/mcp && exec node build/index.js serve-http'
+    sh -c 'cd "$1" && exec node build/index.js serve-http' sh "$VENDOR/paca/mcp"
 
-# ---- 9Router (Next.js standalone) --------------------------------------------
+# ---- 9Router (Next.js, built in ninerouter/) ---------------------------------
 # Plain env names (JWT_SECRET, API_KEY_SECRET, INITIAL_PASSWORD, ...) are
 # inherited as-is from the Altare app config. Only PORT/HOSTNAME/DATA_DIR are
 # pinned to internal values; the public port belongs to Caddy.
 start_bg "9router" env \
     PORT=20128 \
     HOSTNAME=127.0.0.1 \
-    DATA_DIR=/data/9router \
+    DATA_DIR="$DATA_DIR/9router" \
     NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1024}" \
-    su-exec app:app sh -c 'cd /opt/9router && exec node custom-server.js --port 20128'
+    sh -c 'cd "$1" && exec node custom-server.js --port 20128' sh "$APP_DIR/ninerouter"
 
 # ---- Gateway (foreground; container lives and dies with Caddy) ---------------
 log "starting caddy gateway on :${PORT:-26057}"
 trap 'kill $pids 2>/dev/null; exit 0' TERM INT
 HOME=/tmp XDG_DATA_HOME=/tmp/caddy XDG_CONFIG_HOME=/tmp/caddy \
-    caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
+    "$VENDOR/bin/caddy" run --config "$APP_DIR/Caddyfile" --adapter caddyfile &
 caddy_pid=$!
 
-# If any child dies, take the container down so Altare restarts it cleanly
+# If any child dies, take the app down so Altare restarts it cleanly
 # instead of serving a half-broken stack.
 while :; do
     for pid in $pids $caddy_pid; do

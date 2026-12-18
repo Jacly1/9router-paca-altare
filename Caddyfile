@@ -16,7 +16,7 @@
 # Internal upstreams (all on localhost, started by start.sh):
 #   127.0.0.1:20128  9Router        127.0.0.1:8080  Paca API
 #   127.0.0.1:3001   Paca realtime  127.0.0.1:8081  Paca agent-runner
-#   Paca web SPA is served as static files from /srv-paca (no extra process).
+#   Paca web SPA is served as static files from $PACA_WEB_ROOT (no extra process).
 #
 # The public port comes from $PORT (Altare: 26057). TLS is terminated by
 # Altare in front of this container, so Caddy serves plain HTTP only.
@@ -85,26 +85,26 @@
 		}
 	}
 
-	# ---- Paca: plugin bundles (local store under /data) ----------------------
+	# ---- Paca: plugin bundles (local store under data/) -----------------------
 	handle_path /plugins/* {
-		root * /data/plugins-frontend
+		root * {$PLUGINS_FRONTEND_ROOT}
 		header Cache-Control "public, max-age=900, immutable"
 		file_server
 	}
 	handle_path /plugins-mcp/* {
-		root * /data/plugins-mcp
+		root * {$PLUGINS_MCP_ROOT}
 		header Cache-Control "public, max-age=900, immutable"
 		file_server
 	}
 	handle_path /plugins-skills/* {
-		root * /data/plugins-skills
+		root * {$PLUGINS_SKILLS_ROOT}
 		header Cache-Control "public, max-age=900, immutable"
 		file_server
 	}
 
 	# ---- Paca: OAuth + remote MCP + agent bridge -----------------------------
 	handle /oauth/consent {
-		root * /srv-paca
+		root * {$PACA_WEB_ROOT}
 		try_files {path} /index.html
 		file_server
 	}
@@ -128,7 +128,7 @@
 
 	# ---- Paca: SPA (catch-all; includes /, /projects/*, /assets/*) ----------
 	handle {
-		root * /srv-paca
+		root * {$PACA_WEB_ROOT}
 		@assets path /assets/*
 		header @assets Cache-Control "public, max-age=31536000, immutable"
 		try_files {path} /index.html

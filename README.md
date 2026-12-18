@@ -1,8 +1,14 @@
-# 9Router + Paca — satu container untuk Altare
+# 9Router + Paca — satu app untuk Altare (runtime Node.js)
 
-Image gabungan supaya Paca bisa jalan di slot app Altare yang sekarang dipakai
+Repo gabungan supaya Paca bisa jalan di slot app Altare yang sekarang dipakai
 9Router (plan Always Free: 1 slot, 1 port HTTP, 4 GiB RAM, 1.25 CPU).
-Satu container menjalankan: Caddy (gateway, port publik), 9Router (Next.js),
+**Altare tidak menjalankan Dockerfile** (runtime app yang ada hanya
+Node.js/Static), jadi `setup.sh` melakukan apa yang dulu dilakukan
+Dockerfile: mengunduh binary/asset Paca dari layer image resmi `pacaai/*`
+di DockerHub (tanpa Docker, lewat registry API — lihat `fetch-paca.py`),
+mengunduh Bun + Caddy, lalu clone + build 9Router. Dockerfile lama
+tetap disertakan sebagai referensi, tidak dipakai Altare.
+Satu app menjalankan: Caddy (gateway, port publik), 9Router (Next.js),
 Paca API (Go), Paca realtime (Bun), Paca agent-runner (Go), Paca MCP (Node),
 dan SPA Paca sebagai file statis. State eksternal: PostgreSQL + Valkey +
 object storage S3 dari Altare.
@@ -74,57 +80,75 @@ Tambahkan env baru berikut (nilai rahasia dibuat sendiri, jangan commit):
 Opsional: `PACA_COOKIE_SECURE` (default `true`), `PACA_WORKER_CONCURRENCY`
 (default `2`, diturunkan dari 10 demi RAM 4 GiB).
 
-Catatan data 9Router: `DATA_DIR` dipin ke `/data/9router` di image ini.
-Kalau app Altare yang sekarang menyimpan data 9Router (SQLite provider/combo)
-di path lain dan path itu persisten, data lama **tidak otomatis ikut** —
-periksa dulu di console apakah ada volume/persistent storage dan di path apa,
-lalu sesuaikan `DATA_DIR` di `start.sh` sebelum deploy. Kalau tidak ada
-storage persisten, data 9Router memang sudah hilang tiap redeploy selama ini.
+Catatan data 9Router: `DATA_DIR` default-nya folder `data/` di repo ini
+(bisa dioverride lewat env `DATA_DIR`). Kalau app Altare yang sekarang
+menyimpan data 9Router (SQLite provider/combo) di path lain dan path itu
+persisten, data lama **tidak otomatis ikut** — periksa dulu di console
+apakah ada volume/persistent storage dan di path apa, lalu set env
+`DATA_DIR` ke path itu sebelum deploy. Kalau tidak ada storage persisten,
+data 9Router memang sudah hilang tiap redeploy selama ini.
 
 ## Langkah deploy di Altare (lewat browser)
 
-1. Push repo ini (`Dockerfile`, `Caddyfile`, `start.sh`, `README.md`) ke repo
-   GitHub baru, mis. `Jacly1/9router-paca-altare`. (Belum dilakukan.)
-2. Di console Altare, buat dulu resource gratisnya: **PostgreSQL** (1×),
+Command persis untuk app Altare (runtime Node.js 22, root directory `./`):
+
+| Field | Isi |
+|---|---|
+| Install command | `bash setup.sh install` |
+| Build command | `bash setup.sh build` |
+| Start command | `bash start.sh` |
+
+`setup.sh` idempoten: unduhan Paca (~108 MB) dan Bun (~35 MB) dilewati
+bila `vendor/` sudah ada, clone/npm install 9Router dilewati bila
+`ninerouter/` sudah ada, `next build` dilewati bila `.next/BUILD_ID`
+sudah ada. Apakah disk app Altare bertahan antar-deploy belum terverifikasi;
+kalau tidak, setiap deploy mengunduh + build ulang dari nol (lama, dan
+9Router down selama itu).
+
+1. Di console Altare, buat dulu resource gratisnya: **PostgreSQL** (1×),
    **Valkey** (1×), **Object storage U3** + 1 bucket. Catat connection
    string/endpoint/key-nya.
-3. Buka app `9router` yang Live → catat/screenshot semua env + start command
+2. Buka app `9router` yang Live → catat/screenshot semua env + command
    saat ini sebagai cadangan rollback.
-4. Tambahkan env baru dari tabel di atas ke app yang sama. Jangan ubah env
+3. Tambahkan env baru dari tabel di atas ke app yang sama. Jangan ubah env
    9Router yang sudah ada.
-5. Ganti source app ke repo GitHub baru (build dari `Dockerfile`), dan ganti
-   start command menjadi `/usr/local/bin/start.sh` (atau kosongkan bila
-   Altare memakai `CMD` image). Port publik tetap 26057; Caddy membaca
-   `$PORT`.
-6. Deploy. Build akan lama (clone + build Next.js 9Router) dan 9Router down
-   selama proses. Pantau log: urutan sehatnya `[start] starting paca-api`,
-   `paca-realtime`, `paca-agent-runner`, `paca-mcp`, `9router`,
-   `starting caddy gateway`.
-7. Verifikasi:
+4. Ganti source app ke repo ini (`Jacly1/9router-paca-altare`, branch
+   `main`), lalu set install/build/start command sesuai tabel di atas.
+   Port publik tetap 26057; Caddy membaca `$PORT`.
+5. Deploy. Build akan lama (unduh Paca/Bun + clone + npm install + build
+   Next.js 9Router) dan 9Router down selama proses. Pantau log: urutan
+   sehatnya `[start] starting paca-api`, `paca-realtime`,
+   `paca-agent-runner`, `paca-mcp`, `9router`, `starting caddy gateway`.
+6. Verifikasi:
    - `https://9router-8zzd.go.altare.global/` → halaman login Paca.
    - `https://9router-8zzd.go.altare.global/dashboard` → dashboard 9Router.
    - `https://9router-8zzd.go.altare.global/v1/models` → respons 9Router
      (401 tanpa API key itu normal bila `REQUIRE_API_KEY` aktif).
    - Login Paca dengan `PACA_ADMIN_USERNAME`/`PACA_ADMIN_PASSWORD`, buat
      project + task, cek realtime (buka dua tab, ubah task).
-8. Rollback bila gagal: kembalikan source app ke repo `decolua/9router`
-   master, start command `node custom-server.js --port 26057`, env lama
-   (env `PACA_*` boleh dibiarkan, tidak mengganggu), redeploy.
+7. Rollback bila gagal: kembalikan source app ke repo `decolua/9router`
+   master, install `npm install --include=dev`, build
+   `npx next build --turbopack`, start `node custom-server.js --port 26057`,
+   env lama (env `PACA_*` boleh dibiarkan, tidak mengganggu), redeploy.
 
 ## Risiko tersisa
 
 - **RAM 4 GiB untuk 6 proses.** 9Router dibatasi heap Node 1 GiB
   (`--max-old-space-size=1024`). Di bawah beban LLM + Paca bersamaan bisa
   OOM; gejala: container restart, log `[start] FATAL: process ... exited`.
-- **Build di Altare belum teruji** (tidak ada Docker daemon di VPS penyusun).
-  Yang sudah divalidasi: sintaks Caddyfile (`caddy validate` lolos), sintaks
-  `start.sh` (`sh -n`), path binary mengikuti Dockerfile upstream Paca
-  (`/app/api`, `/srv`, realtime `/app`, `/app/agent-runner` + `data/`,
-  MCP `/app/build/index.js`) dan runner stage upstream 9Router.
+- **Deploy di Altare belum teruji.** Yang sudah divalidasi lokal:
+  `setup.sh install` benar-benar mengunduh layer image Paca 0.23.0 dari
+  DockerHub (~108 MB) + Bun 1.3.4; binary API/agent-runner/Caddy statis
+  dan jalan; `caddy validate` lolos dengan binary hasil unduhan;
+  `start.sh`/`setup.sh` lolos `sh -n` dan fail-fast env bekerja.
+  Belum teruji: clone + npm install + `next build` 9Router lewat
+  `setup.sh` (butuh waktu/RAM besar), batas waktu build Altare, apakah
+  `python3`/`git`/`curl` tersedia di runtime Node Altare, dan apakah
+  disk app bertahan antar-deploy.
 - PostgreSQL gratis Altare hanya 256 MB RAM / 1 GB storage; Valkey 64 MB.
   Cukup untuk pemakaian pribadi, bukan tim besar.
 - Migrasi database Paca dijalankan API saat start (perilaku upstream);
   backup PostgreSQL sebelum upgrade versi Paca.
-- Update Paca = naikkan `PACA_VERSION` di Dockerfile; update 9Router =
+- Update Paca = naikkan `PACA_VERSION` (env atau default di `setup.sh`); update 9Router =
   redeploy (clone master terbaru) — keduanya sekaligus menguji ulang
   namespace split di Caddyfile.
